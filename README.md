@@ -1,7 +1,8 @@
 # Crucible 3090
 
-Crucible serves Qwen4-35B-A3B on two 24 GiB RTX 3090s over PCIe, with eight scheduler slots, native one-token MTP drafting, and raw host all-reduce. The reference cards ran at **350 W each**, with PCIe peer-to-peer disabled and no NVLink.
+Crucible serves Qwen4-35B-A3B on two 24 GiB RTX 3090s over PCIe, with eight scheduler slots, 131,072-token context, native two-token MTP drafting and eight pinned sm_86 overlays. The reference cards ran at **350 W each**, with PCIe peer-to-peer disabled and no NVLink.
 
+- **Raw MTP1 → overlays and MTP2.** At eight growing 54K/90K/114K conversations, aggregate output rose from **435.25 to 549.41 tok/s (+26.2%)**. Median per-conversation decode rose from **85.29 to 98.07 tok/s**, and all six warm rounds kept their cache. One 90K conversation decodes at **278–289 tok/s, up from 182–206**. Quality, tool, vision and Hermes checks passed, along with 28/28 Java and 16/16 public coding jobs. [Before and after](RESULTS.md#overlays-and-mtp-2-5-december-2026)
 - **Previous installed profile → Crucible.** At eight offered 90K conversations, aggregate output rose from **492.37 to 785.27 tok/s (+59.5%)** in the second warm wave. The installed profile reached six active sequences and Crucible reached eight. This screening comparison includes all profile changes and used different harness and counter-settling revisions.
 - **Tuned stock → raw, same eight-slot settings.** At eight growing 54K/90K/114K conversations, aggregate output rose from **359.06 to 435.25 tok/s (+21.2%)**. Median per-conversation decode after the first output rose from **78.89 to 85.29 tok/s**. Both retained all six warm rounds. [Benchmark results and qualification](RESULTS.md)
 
@@ -35,21 +36,28 @@ export CUDA_VISIBLE_DEVICES=0,1  # select two RTX 3090s by nvidia-smi index
 export NCCL_P2P_DISABLE=1
 chmod +x runtime/vllm
 export VLLM_BIN="$PWD/runtime/vllm"
-python3 runtime/setup_hostar.py build
-
-# Stop other jobs using the selected cards before the smoke test.
-python3 runtime/setup_hostar.py smoke
+python3 runtime/setup_overlays.py --cache-dir "$VLLM_RUNTIME_CACHE"
 
 export MODEL_ALIAS=qwen4-35b-a3b PORT=8000
 export CONTEXT=131072 MAX_SEQS=8 BATCH_TOKENS=4096 GPU_MEMORY=0.94
-export KV_DTYPE=fp8 BLOCK_SIZE=2112
+export KV_DTYPE=fp8 BLOCK_SIZE=2176
 export COMPILATION_CONFIG='{"decode_cudagraph_capture_request_sizes":[1,2,4,6,8]}'
-HOST_ALLREDUCE=raw bash launch-vllm.sh mtp1
+OVERLAYS=skinny86,hostar_ce,hostll,draftw8,w8dense,pov,hcfuse,moefast bash launch-vllm.sh mtp2
+```
+
+`setup_overlays.py` downloads the [lulakien/qwen4-35b-a3b-2x3090](https://github.com/lulakien/qwen4-35b-a3b-2x3090) overlays at commit `40e5cb27` and checks each file's SHA-256. At launch the wrapper checks them again, and checks that every image file an overlay replaces still has the stock bytes it was written against. The files are mounted read-only over the image, and overlay runs keep their own compile caches. `skinny86` and `moefast` replace small-batch GEMM and MoE kernels; `w8dense` runs the dense projections with 8-bit weights; `hcfuse` fuses the hyper-connection step; `draftw8` gives the MTP head 8-bit weights and a reduced draft vocabulary; `hostar_ce` and `hostll` replace small all-reduces with a pinned host path; and `pov` overlaps prefill with communication. The selection leaves out `qsa86` and `gdn86`: together with `w8dense` they shifted decoding enough that the model added a duplicate tool call. MTP2 needs `BLOCK_SIZE=2176`. With 2,112, vLLM rounds the hybrid page up to 4,224 tokens, shrinking the KV pool and stopping prefix reuse.
+
+The previous profile remains the control: raw host all-reduce, MTP1 and a 2,112-token page. Build and smoke-test the raw extension with both selected cards idle, then launch with `BLOCK_SIZE=2112` and no `OVERLAYS`:
+
+```bash
+python3 runtime/setup_hostar.py build
+python3 runtime/setup_hostar.py smoke
+BLOCK_SIZE=2112 HOST_ALLREDUCE=raw bash launch-vllm.sh mtp1
 ```
 
 The raw extension builds with GPUs and networking hidden. The GPU smoke requires both selected cards idle. It checks raw operations against NCCL, fallbacks and CUDA graph replay. Launch requires a passing smoke receipt for the driver version and ordered GPU pair. The scripts leave configured power limits alone. [Raw host all-reduce guide](runtime/hostar/README.md)
 
-Crucible uses one TP2 listener, FP8 KV, prefix caching and ordinary CPU-pinned FP8 Engram. The pinned allocator ignores the `use_thp` flag. Native MTP uses the head in the target checkpoint. Eligible all-reduces up to 262,144 bytes use mapped pinned host memory. Other reductions use NCCL. From another terminal, check the public alias `qwen4-35b-a3b` at `http://127.0.0.1:8000/v1/models`. For the same-settings stock collective control, stop the foreground server and restart with `HOST_ALLREDUCE=stock bash launch-vllm.sh mtp1`. To isolate drafting, hold the collective fixed and change only `mtp1` to `off`.
+Crucible uses one TP2 listener, FP8 KV, prefix caching and ordinary CPU-pinned FP8 Engram. The pinned allocator ignores the `use_thp` flag. Native MTP uses the head in the target checkpoint. In the raw control, eligible all-reduces up to 262,144 bytes use mapped pinned host memory. Other reductions use NCCL. From another terminal, check the public alias `qwen4-35b-a3b` at `http://127.0.0.1:8000/v1/models`. For the same-settings stock collective control, stop the foreground server and restart with `HOST_ALLREDUCE=stock bash launch-vllm.sh mtp1`. To isolate drafting, hold the collective fixed and change only `mtp1` to `off`.
 
 <details>
 <summary>Alternative recipes for vLLM DFlash2, llama.cpp and PolyStrata</summary>

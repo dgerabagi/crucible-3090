@@ -1,5 +1,75 @@
 # Crucible benchmark results
 
+**435.25 → 549.41 output tok/s (+26.2%)** across eight growing 54K–130K conversations, with all six warm rounds retained, after eight sm_86 overlays and two-token MTP replaced the raw-collective MTP1 profile. One 90K conversation decodes at **278–289 tok/s, up from 182–206**. Every quality check, 28/28 Java jobs and 16/16 public coding jobs qualified.
+
+## Overlays and MTP 2, 5 December 2026
+
+Crucible now loads eight of the ten [lulakien sm_86 overlays](https://github.com/lulakien/qwen4-35b-a3b-2x3090) at commit `40e5cb27`: `skinny86`, `hostar_ce`, `hostll`, `draftw8`, `w8dense`, `pov`, `hcfuse` and `moefast`. It drafts two tokens with the checkpoint's native MTP head, on a 2,176-token hybrid page. The target, TP2, FP8 KV, CPU-pinned Engram, batch 4,096, eight slots, 0.94 requested GPU fraction, 131,072-token context and CUDA graph capture sizes 1/2/4/6/8 are unchanged. Before is the raw MTP1 profile: the same-settings raw run in the collective comparison below, or the release validation run where marked. P2P stays disabled and no kernel module was changed.
+
+| Six warm rounds of growing histories | Before / after aggregate output tok/s | Before / after median per-conversation decode tok/s | Before / after rounds retained |
+| --- | ---: | ---: | ---: |
+| 6 conversations | 411.94 / **486.37** (+18.1%) | 96.23 / **117.21** | 6/6 / 6/6 |
+| 8 conversations | 435.25 / **549.41** (+26.2%) | 85.29 / **98.07** | 6/6 / 6/6 |
+
+The fixed 90K waves are reported for both warm waves because the page size changes how much of each warm prompt is recomputed. On the second warm wave the 2,112-token page reuses all but about 300 tokens of each 91,116-token prompt, while the 2,176-token page reuses 89,216 tokens and recomputes about 1,900. On the first warm wave the order reverses: 1,853 recomputed tokens before, 1,341 after. Conversations that grow by arbitrary amounts recompute about half a page on average with either size.
+
+| Fixed 90K conversations, 480 output tokens | Before warm-1 / warm-2 aggregate tok/s | After warm-1 / warm-2 aggregate tok/s | Before warm-1 / warm-2 median decode | After warm-1 / warm-2 median decode |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 162.21 / 193.40 | **249.33 / 237.53** | 182.12 / 204.98 | **288.69 / 278.10** |
+| 2 | 278.26 / 298.44 | **439.93 / 415.35** | 162.85 / 170.52 | **277.79 / 272.28** |
+| 6 | 508.85 / 651.17 | **635.36** / 610.26 | 108.41 / 124.58 | **134.83 / 128.66** |
+| 8 | 569.28 / 785.27 | **741.74** / 677.49 | 92.92 / 114.29 | **118.58** / 110.96 |
+
+The long-generation check sends 90K prompts and asks for 3,369 output tokens, so it is dominated by decode. Against the release validation run, warm aggregate output rose from **202–204 to 346–348 tok/s** for one conversation, **750–776 to 936–966** for six and **893–932 to 1,009–1,074** for eight. A cold 90K long-tail request completed in 12.2 s instead of 17.1 s.
+
+| Compiled Java jobs | Before cold / warm wall s | After cold / warm wall s | Before / after warm whole-job output tok/s | Before / after qualified |
+| --- | ---: | ---: | ---: | ---: |
+| 6 per wave | 94.43 / 8.07 | **72.08** / 8.51 | 328.68 / 287.1 | 12/12 / 12/12 |
+| 8 per wave | 117.36 / 9.74 | **89.68** / 12.35 | 377.85 / 345.8 | 16/16 / 16/16 |
+
+Cold Java waves finished 24% sooner: summed time to first output for the same 543K–690K uncached prompt tokens fell from 550 to 413 s at six and from 915 to 692 s at eight. In the warm eight-job wave the model wrote 4,270 tokens instead of 3,681 and recomputed 46,880 prompt tokens instead of 28,990, so its wall time rose. The release validation run measured 337.6 tok/s for the same wave.
+
+The public coding stage qualified **16 of 16** jobs; the release validation run qualified 14 of 16. Strict JSON retrieval at 54K, 90K and 114K, the two-call tool checks, long generation and natural stopping, Hermes at low and xhigh reasoning, the four-image vision canary and the loaded client checks passed on the after profile. The second launch for the growing test passed the quality checks again.
+
+The extended multi-tool check was repeated 20 times streamed and 20 times plain at temperature 0, then 80 times at temperature 0.7, top-p 0.8 and top-k 20 with fixed seeds. The after profile made the expected two calls in **40/40** greedy and **160/160** sampled requests across two launches. The before profile made two calls in 35/40 greedy requests, one call in the other five, and two calls in 38/40 sampled requests. At the stop after the second call, the before profile gave the token that would start a third call a probability of 0–0.12 across its greedy samples. The after profile gave it 0.0046.
+
+| Memory | Before | After |
+| --- | ---: | ---: |
+| vLLM-reported available KV cache memory, rank 0 | 7.98 GiB | 9.04 GiB |
+| Logical KV pool | 899,481 tokens (6.86 × 131,072) | **968,654 tokens (7.39 × 131,072)** |
+| Ready free MiB per card | 2,968 | 3,006 |
+| Minimum sampled free MiB under load | 1,926 | 1,942 |
+| Worker PSS at readiness | 38.56 GiB | 38.27 GiB |
+
+### Short prompts and the uraniumchonk comparison
+
+The [uraniumchonk 2 × RTX 3090 vLLM recipe](https://github.com/uraniumchonk/llm-engine-qwen-optimization) reports cold aggregate output for about 1K-token prompts with 512 output tokens per request, including time to first output. Both Crucible profiles ran that shape on fresh launches, followed by two warm waves of the same conversations. The warm prompts stayed under one page, so no prefix was reused.
+
+| Requests | Before cold / warm-1 / warm-2 | After cold / warm-1 / warm-2 | uraniumchonk MTP2, cold |
+| ---: | ---: | ---: | ---: |
+| 1 | 182.02 / 177.70 / 180.08 | **274.65 / 270.88 / 262.41** | 282 |
+| 2 | 310.32 / 290.02 / 293.49 | **434.64 / 420.83 / 421.14** | 458 |
+| 4 | 501.75 / 466.03 / 430.11 | **691.71 / 607.24 / 556.95** | 741 |
+| 8 | 746.69 / 620.96 / 579.69 | 684.03 / **745.86 / 615.13** | 1,130 |
+
+Averaged over the three waves, the after profile is 50% faster than before at one request, 43% at two and 33% at four. Its cold rows are within 3–7% of the published ones. At eight it averages 682 tok/s against 649 before and 1,130 published. The published setup enables PCIe peer-to-peer through a PCIe switch with NVIDIA's open kernel modules and the GeForce P2P patch, and credits it with 10–15% at one request and 54.6% at eight. It also uses BF16 KV with a 597,328-token pool at 262,144 maximum context, and its MoE runs are not bit-repeatable. Crucible keeps P2P disabled and the stock kernel modules. The MTP2 page-size finding came from that repository.
+
+### Rejected overlay sets
+
+All rows use MTP1 on the 2,112-token page unless stated. Speeds are aggregate output tok/s on the 90K warm-2 wave at one / two / eight conversations; that wave favors the 2,112-token page, as explained above.
+
+| Trial | Speed | KV pool | Why it was not adopted |
+| --- | --- | ---: | --- |
+| All ten overlays | 227 / 399 / 965 | 1,043,660 | Every greedy multi-tool request added a duplicate third call. The probability of starting a third call was 0.92. |
+| Nine overlays, all but `hcfuse` | 224 / 368 / 957 | 1,042,022 | Probability of a third call 0.20; only 31/40 sampled requests made both calls, the rest stopped after one. |
+| Adopted eight overlays, MTP1 | 269 / 404 / 670 | **1,043,660** | Clean (80/80 sampled) and holds 7.96 full contexts instead of 7.39. Averaged over both warm waves and both MTP2 launches, MTP2 decoded 5% faster at one conversation and 14% faster at two, with 16% more aggregate output at eight. |
+| Eight overlays without `w8dense` and `hcfuse` | 230 / 371 / 895 | 894,566 | Clean (80/80 sampled), but decode at one and two conversations was 248 and 200–207 tok/s, with a smaller pool. |
+| Adopted set, MTP2 on a forced 2,112-token page | — | — | vLLM rounded the hybrid page up to 4,224 tokens, which shrank the KV pool and stopped prefix reuse. |
+
+`hostar_ce`, `hostll` and `pov` produced output distributions identical to the raw collective on the probes. The regression came from `w8dense` together with `qsa86` and `gdn86`, and grew when `hcfuse` was added. `w8dense` and `hcfuse` without the other two stayed within the before profile's own spread. MTP2 keeps a second draft step's KV, so its pool is 7% smaller than the same overlays with MTP1. It is still 8% larger than the before profile.
+
+## Previous profile
+
 **492.37 → 785.27 output tok/s (+59.5%)** across eight offered long-context conversations in the second warm wave. The previous installed configuration peaked at six active sequences. Crucible peaked at eight. This preliminary comparison includes changes to batching, slot count, Engram placement and the collective. The installed run also used an older harness and counter-settling protocol.
 
 ## Release validation, 5 December 2026

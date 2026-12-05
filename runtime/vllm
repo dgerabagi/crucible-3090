@@ -11,6 +11,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 from setup_vllm import FILES, PACKAGE, require_file, verify_bundle, verify_overlay
+import setup_overlays
 
 DRAFT_CONFIG_SHA = "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
 DRAFT_WEIGHT_BYTES = 790326352
@@ -230,12 +231,16 @@ def isolation_args(bundle, state, target, draft, overlay, devices, libraries, p2
     return args
 
 
-def allreduce_mode(environment, draft):
+def allreduce_mode(environment, draft, overlays=()):
     mode = environment.get("HOST_ALLREDUCE") or "stock"
+    if "hostar_ce" in overlays and environment.get("NCCL_P2P_DISABLE", "1") != "1":
+        raise ValueError("The hostar_ce overlay requires NCCL_P2P_DISABLE=1 on the PCIe RTX 3090 pair.")
     if mode == "stock":
         return mode
     if mode != "raw":
         raise ValueError("HOST_ALLREDUCE must be stock (default) or raw.")
+    if "hostar_ce" in overlays:
+        raise ValueError("HOST_ALLREDUCE=raw and the hostar_ce overlay replace the same collective; choose one.")
     if draft is not None:
         raise ValueError("HOST_ALLREDUCE=raw does not support the DFlash2 overlay; use off or mtp modes.")
     if environment.get("NCCL_P2P_DISABLE", "1") != "1":
@@ -272,12 +277,17 @@ def main():
     if not cache_value:
         raise ValueError("Set VLLM_RUNTIME_CACHE to the directory prepared by setup_vllm.py.")
     cache = Path(cache_value).resolve(strict=True)
-    bundle, state, overlay = cache / "bundle", cache / "state", cache / "dflash-overlay"
+    overlays = setup_overlays.parse(os.environ.get("OVERLAYS", ""))
+    # Overlay runs keep their own compile, Triton and extension caches beside the stock ones.
+    bundle, overlay = cache / "bundle", cache / "dflash-overlay"
+    state = cache / ("state-overlays" if overlays else "state")
     verify_bundle(bundle)
     target, draft, command = server_args(sys.argv[1:])
-    mode = allreduce_mode(os.environ, draft)
+    mode = allreduce_mode(os.environ, draft, overlays)
     if draft is not None:
         verify_overlay(overlay)
+    overlay_binds, overlay_env = (setup_overlays.serving_args(cache, bundle / "rootfs", overlays)
+                                  if overlays else ([], {}))
     os.umask(0o077)
     state.mkdir(exist_ok=True)
     if state.is_symlink():
@@ -288,6 +298,10 @@ def main():
     check_devices(devices)
     args = isolation_args(bundle, state, target, draft, overlay, devices, libraries,
                           os.environ.get("NCCL_P2P_DISABLE", "1"))
+    # Overlay files bind after the DFlash2 publisher files, so pov's tapped model.py wins.
+    args.extend(overlay_binds)
+    for key, value in overlay_env.items():
+        args.extend(["--setenv", key, value])
     if mode == "raw":
         from setup_hostar import raw_serving_args
 
