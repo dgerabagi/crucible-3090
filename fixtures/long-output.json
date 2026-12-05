@@ -1,0 +1,4 @@
+{
+  "system": "You maintain a Java service. Use the incident archive to write executable test examples and concrete expected results.",
+  "user": "Write a numbered testing manual for the Java service archive below. Include 180 distinct numbered test cases, each with runnable Java, setup, and its exact expected result. Continue until all 180 are complete. Include boundary conditions, concurrency, cancellation, cache invalidation and rollback tests."
+}

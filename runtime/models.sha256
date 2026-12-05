@@ -1,0 +1,15 @@
+50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d  models/qwen4-dflash2/model.safetensors
+62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f  models/qwen4-dflash2/config.json
+14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba  models/target-meta/config.json
+33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0  models/target-meta/tokenizer-compat/chat_template.jinja
+c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd  models/target-meta/tokenizer-compat/merges.txt
+316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9  models/target-meta/tokenizer-compat/tokenizer_config.json
+acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  models/target-meta/tokenizer-compat/tokenizer.json
+af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42  models/target-meta/tokenizer-compat/vocab.json
+513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c  models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4  models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8  models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4  models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f  models/UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf
+936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e  models/UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf
+0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec  models/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file

@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Run the prepared vLLM image with the argument interface of launch-vllm.sh."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+from setup_vllm import FILES, PACKAGE, require_file, verify_bundle, verify_overlay
+
+DRAFT_CONFIG_SHA = "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+DRAFT_WEIGHT_BYTES = 790326352
+UUID = r"GPU-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+SWITCHES = {
+    "--trust-remote-code", "--disable-custom-all-reduce", "--enable-prefix-caching",
+    "--enable-prompt-tokens-details", "--disable-log-requests", "--enable-auto-tool-choice",
+}
+OPTIONS = {
+    "--served-model-name", "--dtype", "--tensor-parallel-size",
+    "--engram-config.disk_offload", "--engram-config.cpu_offload", "--engram-config.use_thp",
+    "--max-model-len", "--max-num-seqs", "--max-num-batched-tokens", "--gpu-memory-utilization",
+    "--kv-cache-dtype", "--limit-mm-per-prompt", "--tool-call-parser", "--reasoning-parser",
+    "--block-size", "--compilation-config", "--speculative-config", "--host", "--port",
+}
+DRIVER_LIBS = (
+    "libcuda.so.1", "libnvidia-ml.so.1", "libnvidia-ptxjitcompiler.so.1",
+    "libnvidia-allocator.so.1", "libnvidia-nvvm.so.4",
+)
+# nvidia-smi can hang on a wedged driver, so the inventory query is bounded and fails closed.
+QUERY_TIMEOUT = 20
+GPU_INDEX_QUERY = [
+    "nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader,nounits",
+]
+GPU_XML_QUERY = ["nvidia-smi", "-q", "-x"]
+CONTROL_DEVICES = ("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools")
+
+
+def server_args(argv):
+    if len(argv) < 2 or argv[0] != "serve":
+        raise ValueError("Run via launch-vllm.sh with VLLM_BIN set to this executable.")
+    target = Path(argv[1]).resolve(strict=True)
+    if not all((target / name).is_file() for name in ("config.json", "model.safetensors.index.json")):
+        raise ValueError("Expected local checkpoint config and safetensors index.")
+
+    port, draft = "8000", None
+    command = ["vllm", "serve", "/run/local-model"]
+    seen = set()
+    args = iter(argv[2:])
+    for option in args:
+        if option in seen:
+            raise ValueError(f"Duplicate launcher option: {option}")
+        seen.add(option)
+        if option in SWITCHES:
+            command.append(option)
+            continue
+        if option not in OPTIONS:
+            raise ValueError(f"Unsupported launcher option: {option}")
+        value = next(args, None)
+        if value is None or value.startswith("--"):
+            raise ValueError(f"Missing value for {option}")
+        if option == "--host":
+            if value != "127.0.0.1":
+                raise ValueError("The bind address must be 127.0.0.1.")
+            continue
+        if option == "--port":
+            if not re.fullmatch(r"[0-9]{1,5}", value) or not 1024 <= int(value) <= 65535:
+                raise ValueError("Choose a port from 1024 to 65535.")
+            port = value
+            continue
+        if option == "--tensor-parallel-size" and value != "2":
+            raise ValueError("The pinned vLLM launcher requires tensor parallel size 2.")
+        if option == "--speculative-config":
+            config = json.loads(value)
+            if not isinstance(config, dict):
+                raise ValueError("Expected a speculative configuration JSON object.")
+            method = config.get("method")
+            if method == "dflash":
+                if set(config) != {"method", "model", "num_speculative_tokens", "kv_cache_dtype"}:
+                    raise ValueError("Unexpected DFlash2 configuration keys.")
+                draft_path = config["model"]
+                if not isinstance(draft_path, str) or not draft_path:
+                    raise ValueError("Set DRAFT_PATH to the pinned local DFlash2 checkpoint.")
+                draft = Path(draft_path).resolve(strict=True)
+                require_file(draft / "config.json", DRAFT_CONFIG_SHA)
+                if (draft / "model.safetensors").stat().st_size != DRAFT_WEIGHT_BYTES:
+                    raise ValueError("DFlash2 draft weight size differs from the pinned snapshot.")
+                config["model"] = "/run/local-dflash"
+            elif method != "mtp" or set(config) != {"method", "num_speculative_tokens", "index_share_for_mtp_iteration"}:
+                raise ValueError("Use the launcher's native MTP or DFlash2 modes.")
+            value = json.dumps(config)
+        command.extend([option, value])
+    if "--tensor-parallel-size" not in seen:
+        command.extend(["--tensor-parallel-size", "2"])
+    command.extend(["--host", "127.0.0.1", "--port", port])
+    return target, draft, command
+
+
+def inventory_field(element, tag):
+    fields = element.findall(tag)
+    if len(fields) != 1 or len(fields[0]) or not fields[0].text:
+        raise ValueError(f"nvidia-smi XML requires exactly one nonempty {tag} field.")
+    value = fields[0].text.strip()
+    if not value or not value.isprintable():
+        raise ValueError(f"nvidia-smi XML has an invalid {tag} field.")
+    return value
+
+
+def parse_gpu_inventory(index_csv, device_xml):
+    """Join the supported ordinal and device-node queries using the full GPU UUID."""
+    indices, ordinals = {}, set()
+    for line in index_csv.splitlines():
+        row = [field.strip() for field in line.split(",")]
+        if len(row) != 2 or not re.fullmatch(r"0|[1-9][0-9]*", row[0]) or not re.fullmatch(UUID, row[1]):
+            raise ValueError("nvidia-smi returned an invalid GPU index/UUID row.")
+        index, uuid = row[0], row[1].lower()
+        if index in ordinals or uuid in indices:
+            raise ValueError("nvidia-smi returned a duplicate GPU index or UUID.")
+        ordinals.add(index)
+        indices[uuid] = index
+
+    try:
+        root = ET.fromstring(device_xml)
+    except ET.ParseError as error:
+        raise ValueError(f"nvidia-smi returned invalid GPU XML: {error}") from None
+    if root.tag != "nvidia_smi_log":
+        raise ValueError("nvidia-smi returned an unexpected GPU XML root.")
+    rows = root.findall("gpu")
+    if not rows or inventory_field(root, "attached_gpus") != str(len(rows)):
+        raise ValueError("nvidia-smi XML has an inconsistent GPU count.")
+
+    devices, minors = {}, set()
+    for row in rows:
+        uuid = inventory_field(row, "uuid")
+        minor = inventory_field(row, "minor_number")
+        name = inventory_field(row, "product_name")
+        if (not re.fullmatch(UUID, uuid) or not re.fullmatch(r"0|[1-9][0-9]*", minor)
+                or name in {"N/A", "[N/A]", "Unknown"}):
+            raise ValueError("nvidia-smi returned an invalid GPU UUID, device minor or product name.")
+        key = uuid.lower()
+        if key in devices or minor in minors:
+            raise ValueError("nvidia-smi XML has a duplicate GPU UUID or device minor.")
+        minors.add(minor)
+        devices[key] = (uuid, minor, name)
+    if indices.keys() != devices.keys():
+        raise ValueError("nvidia-smi GPU index and XML queries disagree on GPU UUIDs.")
+    return [(index, *devices[uuid]) for uuid, index in indices.items()]
+
+
+def select_devices(inventory, selection):
+    devices = {}
+    for index, uuid, minor, name in inventory:
+        if re.fullmatch(r"(?:NVIDIA )?(?:GeForce )?RTX 3090", name):
+            devices[index] = devices[uuid] = (uuid, f"/dev/nvidia{minor}")
+    chosen = selection.split(",")
+    if len(chosen) != 2 or any(key not in devices for key in chosen):
+        raise ValueError("Set CUDA_VISIBLE_DEVICES to two RTX 3090 indices or full UUIDs from nvidia-smi.")
+    selected = [devices[key] for key in chosen]
+    if selected[0] == selected[1]:
+        raise ValueError("Select two distinct RTX 3090 cards.")
+    return selected
+
+
+def driver_mounts(ldconfig):
+    paths = {}
+    for line in ldconfig.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[-2] != "=>" or "x86-64" not in line:
+            continue
+        name = fields[0]
+        if name in DRIVER_LIBS or name.startswith("libnvidia-gpucomp.so."):
+            paths.setdefault(name, fields[-1])
+    missing = set(DRIVER_LIBS) - paths.keys()
+    if missing:
+        raise ValueError("Missing host driver libraries: " + ", ".join(sorted(missing)))
+    mounts = []
+    aliases = set()
+    for name, entry in paths.items():
+        location = Path(entry).resolve(strict=True)
+        for alias in dict.fromkeys((name, location.name)):
+            if alias not in aliases:
+                mounts.extend(["--ro-bind", str(location), f"/run/host-driver/{alias}"])
+                aliases.add(alias)
+        if name in {"libcuda.so.1", "libnvidia-ml.so.1", "libnvidia-nvvm.so.4"}:
+            mounts.extend(["--symlink", name, f"/run/host-driver/{name.rsplit('.', 1)[0]}"])
+    return mounts
+
+
+def isolation_args(bundle, state, target, draft, overlay, devices, libraries, p2p):
+    args = [
+        "bwrap", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--disable-userns",
+        "--die-with-parent", "--cap-drop", "ALL", "--clearenv", "--ro-bind", str(bundle / "rootfs"), "/",
+        "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys",
+        "--perms", "1777", "--size", "10737418240", "--tmpfs", "/dev/shm",
+        "--perms", "1777", "--tmpfs", "/tmp", "--tmpfs", "/run",
+        "--bind", str(state), "/run/local-state", "--dir", "/run/host-driver", "--chdir", "/vllm-workspace",
+        "--ro-bind", str(target), "/run/local-model",
+    ]
+    environment = {
+        "PATH": "/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",
+        "LD_LIBRARY_PATH": "/run/host-driver:/usr/local/cuda/lib64", "CUDA_HOME": "/usr/local/cuda",
+        "HOME": "/run/local-state", "USER": "vllm", "LOGNAME": "vllm",
+        "LANG": "C.UTF-8", "TERM": "dumb", "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
+        "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1",
+        "VLLM_DO_NOT_TRACK": "1", "VLLM_ENABLE_CUDA_COMPATIBILITY": "0", "VLLM_USE_RUST_FRONTEND": "1",
+        "TORCH_CUDA_ARCH_LIST": "8.6", "VLLM_HOST_IP": "127.0.0.1",
+        "NCCL_SOCKET_IFNAME": "=lo", "GLOO_SOCKET_IFNAME": "lo",
+        "CUDA_VISIBLE_DEVICES": ",".join(uuid for uuid, _ in devices),
+    }
+    if p2p == "1":
+        environment.update(NCCL_P2P_DISABLE="1", NCCL_CUMEM_ENABLE="0")
+    elif p2p == "0":
+        environment.update(NCCL_P2P_LEVEL="NVL")
+    else:
+        raise ValueError("NCCL_P2P_DISABLE must be 1 (PCIe default) or 0 (NVLink).")
+    if draft is not None:
+        args.extend(["--ro-bind", str(draft), "/run/local-dflash"])
+        for name in FILES:
+            args.extend(["--ro-bind", str(overlay / "vllm" / name), "/" + (PACKAGE / name).as_posix()])
+        environment["QWEN4_DFLASH_TAP"] = "mix"
+    for key, value in environment.items():
+        args.extend(["--setenv", key, value])
+    args.extend(libraries)
+    for device in [*(path for _, path in devices), "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools"]:
+        args.extend(["--dev-bind", device, device])
+    return args
+
+
+def allreduce_mode(environment, draft):
+    mode = environment.get("HOST_ALLREDUCE") or "stock"
+    if mode == "stock":
+        return mode
+    if mode != "raw":
+        raise ValueError("HOST_ALLREDUCE must be stock (default) or raw.")
+    if draft is not None:
+        raise ValueError("HOST_ALLREDUCE=raw does not support the DFlash2 overlay; use off or mtp modes.")
+    if environment.get("NCCL_P2P_DISABLE", "1") != "1":
+        raise ValueError("HOST_ALLREDUCE=raw requires NCCL_P2P_DISABLE=1 on the PCIe RTX 3090 pair.")
+    return mode
+
+
+def query_gpu_inventory(command, timeout):
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"nvidia-smi GPU inventory timed out after {timeout:g} s.") from None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[:300] or "no output"
+        raise ValueError(f"nvidia-smi GPU inventory failed with exit code {result.returncode}: {detail}")
+    return result.stdout
+
+
+def gpu_inventory(timeout=QUERY_TIMEOUT):
+    """Return read-only GPU inventory with ordinals and verified device minors."""
+    return parse_gpu_inventory(query_gpu_inventory(GPU_INDEX_QUERY, timeout),
+                               query_gpu_inventory(GPU_XML_QUERY, timeout))
+
+
+def check_devices(devices):
+    for device in [*(path for _, path in devices), *CONTROL_DEVICES]:
+        if not Path(device).is_char_device():
+            raise ValueError(f"Missing NVIDIA character device: {device}")
+
+
+def main():
+    cache_value = os.environ.get("VLLM_RUNTIME_CACHE")
+    if not cache_value:
+        raise ValueError("Set VLLM_RUNTIME_CACHE to the directory prepared by setup_vllm.py.")
+    cache = Path(cache_value).resolve(strict=True)
+    bundle, state, overlay = cache / "bundle", cache / "state", cache / "dflash-overlay"
+    verify_bundle(bundle)
+    target, draft, command = server_args(sys.argv[1:])
+    mode = allreduce_mode(os.environ, draft)
+    if draft is not None:
+        verify_overlay(overlay)
+    os.umask(0o077)
+    state.mkdir(exist_ok=True)
+    if state.is_symlink():
+        raise ValueError("The runtime state directory must be inside the cache.")
+    devices = select_devices(gpu_inventory(), os.environ.get("CUDA_VISIBLE_DEVICES", "0,1"))
+    ldconfig = shutil.which("ldconfig") or "/sbin/ldconfig"
+    libraries = driver_mounts(subprocess.check_output([ldconfig, "-p"], text=True))
+    check_devices(devices)
+    args = isolation_args(bundle, state, target, draft, overlay, devices, libraries,
+                          os.environ.get("NCCL_P2P_DISABLE", "1"))
+    if mode == "raw":
+        from setup_hostar import raw_serving_args
+
+        args.extend(raw_serving_args(cache, bundle, devices))
+    os.execvp(args[0], [*args, "--", *command])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(str(error)) from None

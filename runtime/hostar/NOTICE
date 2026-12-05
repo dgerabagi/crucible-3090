@@ -1,0 +1,23 @@
+Raw mapped-host all-reduce for the Qwen4 35B-A3B dual RTX 3090 vLLM recipe
+==========================================================================
+
+Third-party code, Apache License 2.0 (full text in LICENSE-APACHE-2.0 in this directory):
+
+- hostar.py: raw mapped-host all-reduce CUDA kernel and host wrapper from
+  lulakien/qwen4-35b-a3b-2x3090, commit 27e70cc2c2ddf1fac3daa002b1bd34e552619e3f.
+  Modified for this recipe: Python startup, resource cleanup and GPU flag observation,
+  as marked in the file header.
+- cuda_communicator.py: modified copy of
+  vllm/distributed/device_communicators/cuda_communicator.py from vLLM commit
+  f247de72ba79b767ef778ec3b8ae042f77f56c13. Copyright contributors to the vLLM project.
+  Modified: tensor-parallel world-size-2 ordinary Gloo groups call
+  torch_gloo.start_host_ar, all_reduce tries the raw backend first for eligible inputs,
+  and destroy stops the progress observer and releases the backend before NCCL.
+
+Integration modules under the toolkit's MIT license (rank coordination, graph-safe wrapper
+and probes around the raw kernel): control.py, torch_gloo.py, build_probe.py, gpu_smoke.py.
+
+Original toolkit scripts under the toolkit's MIT license: runtime/setup_hostar.py,
+runtime/test_hostar.py, runtime/vllm, runtime/setup_vllm.py and launch-vllm.sh.
+
+The six overlay modules above are pinned by SHA-256 in runtime/setup_hostar.py.

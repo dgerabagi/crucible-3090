@@ -1,0 +1,95 @@
+# Crucible benchmark results
+
+**492.37 → 785.27 output tok/s (+59.5%)** across eight offered long-context conversations in the second warm wave. The previous installed configuration peaked at six active sequences. Crucible peaked at eight. This preliminary comparison includes changes to batching, slot count, Engram placement and the collective. The installed run also used an older harness and counter-settling protocol.
+
+## Release validation, 5 December 2026
+
+The final public-launcher run used the selected eight-slot raw collective, TP2, ordinary CPU-pinned Engram, FP8 KV and native MTP1 profile. Its [sanitized validation record](validation.json) preserves the overall **failed** status: 10 of 11 stages passed, and the generic public coding stage qualified **14 of 16** jobs. In one cold six-worker job the model read and patched the file, then stopped before calling the required test tool; its paired warm job was unavailable. This is a model workflow limitation. The service was deployed with this limitation recorded; the full suite did not pass.
+
+The production-catalog Java stage qualified **28/28 individual jobs** across six and eight workers, cold and warm. The eight-worker warm wave reached eight active sequences and completed in **9.46 s**. The six-worker warm wave completed correctly but peaked at four active sequences, so it is not evidence of six simultaneous warm jobs. Retrieval and strict JSON, exact multi-tool use, long generation and natural stopping, Hermes at both tested reasoning settings, vision, and the loaded client checks passed. The loaded checks used six growing conversations; their overlap guard passed, without establishing full-width activity in every warm round.
+
+The fixed-output 90K test's second warm wave measured the following. Each conversation emitted 480 output tokens, with 91,115–91,117 prompt tokens and about 90,816 cached tokens. These are aggregate wall rates for output generation, not completed coding-job throughput. Per-conversation decode excludes time to first output. The checkpoint's native MTP head was loaded; the final counters did not establish verified proposed and accepted totals, and no fresh matched drafting-off run accompanied this validation.
+
+| Offered / peak active conversations | Aggregate output tok/s | Median per-conversation decode tok/s |
+| --- | ---: | ---: |
+| 1 / 1 | 195.20 | 206.38 |
+| 2 / 2 | 322.71 | 177.24 |
+| 6 / 6 | 676.11 | 126.95 |
+| 8 / 8 | 798.91 | 114.05 |
+
+This is one additional candidate run. The earlier installed baseline was not repeated with this final harness, so 798.91 does not turn the preliminary installed-versus-candidate comparison into a controlled final comparison. No verified 7× improvement over the retired 27B deployment is claimed.
+
+## Installed profile and Crucible
+
+Each of eight requests completed and emitted 480 tokens. The fixed-output wave started at about 90K tokens before warm follow-ups. Both runs used the same Tech2wild Qwen4-35B-A3B-W4A16-FP8PLE weights, TP2, FP8 KV, native Qwen4ExpMTP at depth one, and the same two 350 W RTX 3090s. Input lengths and cached token counts were measured on the second warm wave.
+
+| Profile | HTTP accepted / completed | Peak active / waiting | Input tokens per request | Cached tokens per request | Aggregate wall output tok/s | Median post-first-output tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Installed, stock collectives, disk Engram, batch 2,048, six slots, 0.90 | 8/8 | 6 / 5 | 91,116–91,117 | 90,816 | 492.37 | 107.56 |
+| Crucible, raw host all-reduce, CPU-pinned Engram, batch 4,096, eight slots, 0.94 | 8/8 | 8 / 0 | 91,114–91,117 | 90,816 | 785.27 | 114.29 |
+
+## Same-settings collective comparison
+
+The two tuned controls kept the target, native MTP1, CPU-pinned Engram, FP8 KV, batch 4,096, eight slots, 0.94 requested GPU fraction, 2,112-token pages, 131,072-token context and CUDA graph capture sizes 1/2/4/6/8 fixed. The raw profile changes the small-payload all-reduce path. The same fixed-output test improved **738.46 → 785.27 aggregate tok/s (+6.3%)**. In the separate eight-growing workload, the change was **359.06 → 435.25 (+21.2%)**. The trials reported different realized KV allocations.
+
+| Workload | Tuned stock / raw aggregate output tok/s | Tuned stock / raw median post-first-output tok/s | Tuned stock / raw peak active | Tuned stock / raw peak waiting |
+| --- | ---: | ---: | ---: | ---: |
+| Second warm wave, 2 × 90K | 284.89 / 298.44 | 156.36 / 170.52 | 2 / 2 | 0 / 0 |
+| Second warm wave, 6 × 90K | 615.25 / 651.17 | 116.73 / 124.58 | 6 / 6 | 0 / 4 |
+| Second warm wave, 8 × 90K | 738.46 / 785.27 | 105.84 / 114.29 | 8 / 8 | 6 / 0 |
+| Six warm rounds, 6 growing histories | 339.41 / 411.94 | 93.05 / 96.23 | 6 / 6 | 5 / 4 |
+| Six warm rounds, 8 growing histories | 359.06 / 435.25 | 78.89 / 85.29 | 8 / 8 | 6 / 7 |
+
+Each eight-wide growing run accepted and completed 48 warm requests and retained all six rounds. The stock run proposed and accepted 12,243 / 10,770 MTP tokens. The raw run proposed and accepted 12,027 / 10,990. At six growing, the respective counts were 9,084 / 8,176 and 9,024 / 8,243. In the two eight-wide fixed waves the median cached fraction was 99.67%. Their older draft-counter format lacks the request coverage used to attribute counts in the growing trials.
+
+Wall output rate divides reported completion tokens by elapsed time from submission to last completion. Warm growing results include the client gaps between rounds. Per-conversation decode is estimated from SSE output timing after the first output and can be noisy with bursty delivery. Sampled activity and waiting are separate maxima. Growing histories started at 54K, 90K and 114K, then added about 2.2K input tokens per round plus the previous answer. The largest late prompts were about 130.1K. A round retained cache when every conversation reported reuse of at least 90% of its previous prompt plus output.
+
+## Qualification and production-shaped work
+
+Crucible passed the strict JSON retrieval checks at 54K, 90K and 114K and the two-call tool checks. All **28 compiled Java screen jobs** completed correctly and met per-job qualification at six and eight offered, cold and warm. The tuned stock controls also qualified all 28. The six-job warm result improved in this run. The eight-job warm result was similar by wall time despite a higher output rate from a different number of generated tokens.
+
+| Configuration | Jobs per wave | Cold / warm qualified | Cold / warm wall seconds | Warm whole-job output tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Tuned stock | 6 | 6 / 6 | 95.72 / 23.50 | 118.96 |
+| Crucible | 6 | 6 / 6 | 94.43 / 8.07 | 328.68 |
+| Tuned stock | 8 | 8 / 8 | 118.47 / 9.53 | 352.76 |
+| Crucible | 8 | 8 / 8 | 117.36 / 9.74 | 377.85 |
+
+The Java rate includes model turns, tool execution, compilation and result verification. Screening used the serving workload’s held-out tool catalog. The public Java runner uses 30 synthetic tools, the same context-length targets and different request bytes. Run it locally as described in the [README](README.md#compiled-coding-jobs).
+
+## Other measured configurations
+
+| Trial | Measured result | Qualification and limits |
+| --- | --- | --- |
+| vLLM raw, nine slots, 0.96 | Eight growing histories reached **450.68** output tok/s and retained 6/6 rounds. Nine growing reached **115.94**, with 2 retained out of 3 completed rounds. Ten offered reached nine active and lost a prefix on the first warm round. | All 46 Java jobs correct and qualified. Nine sustained growing histories exceeded reliable prefix capacity in this screen. |
+| vLLM native CPU KV, 24 GiB, 12 slots, MTP1 | At 8 / 10 / 12 / 14 offered, warm throughput was **381.23 / 370.18 / 359.69 / 380.53** tok/s. Warm sampled peak active was 8 / 10 / 10 / 10. All six growth rounds retained at each width. | All 56 Java jobs correct and qualified. Warm ten- and twelve-job waves both peaked at nine active. |
+| vLLM native CPU KV, 24 GiB, 16 slots, drafting off | At 8 / 12 / 16 / 18 offered, warm throughput was **374.53 / 369.73 / 346.20 / 357.55** tok/s. Sampled active peaks were 8 / 12 / 13 / 14. All six growth rounds retained at each width. | All 68 Java jobs qualified individually. The warm 16-job wave peaked at 12 active. The profile failed the extended two-tool check, passing one of two cases. |
+| vLLM Inductor request | **296.07** output tok/s at eight growing, all six rounds retained. | The model reported no `torch.compile` support and selected `FULL_DECODE_ONLY`. This measures the decode-graph fallback. |
+| llama.cpp, Unsloth UD-IQ4_XS, 2 × 3 slots, external Q8_0 Engram, Q8_0 KV and CPU expert spill | Six fixed warm 90K active, drafting off → RadixArk Q4_0 DFlash2 cap five **192.46 → 298.69** wall output tok/s, **34.12 → 60.08** median post-first-output. Drafted / accepted **3,620 / 2,144** in that draft-on wave. | Off qualified 6/6 cold and warm Java. Draft-on qualified 5/6 in each. The corresponding no-spill Q8 KV attempt ran out of room allocating its prefill buffer. |
+| llama.cpp, same target and Engram, Q4_0 KV and GPU experts | Six growing, off → the same DFlash2 cap five **162.65 → 206.44** wall output tok/s, **38.54 → 59.13** median post-first-output. Six active and all six rounds retained. Drafted / accepted **29,305 / 11,355**. | Both qualified 6/6 cold and warm Java and failed extended multi-tool qualification. At eight offered both peaked at six active and lost a prefix. |
+| PolyStrata, Unsloth UD-IQ4_XS, one replica slot/card, Q8_0 KV and suffix lookup zero | Two fixed warm 90K streams, true off → Poly Q4_0 DFlash2 at depth seven **251.20 → 314.20** wall output tok/s. Drafted / accepted **903 / 515** with DFlash2. | Each qualified 2/2 cold and warm Java, and each failed extended multi-tool qualification. |
+| PolyStrata, same target, Q8_0 KV, true off, eight parked entries | Six growing, 3 slots/card and 16 GiB parking/listener **168.37** wall output tok/s. Shared six slots and 32 GiB parking **108.40**. Each retained 6/6 rounds at width six. Replicas retained 6/6 at eight and ten offered, and the shared profile lost a prefix on its first warm round at eight offered. | Steady counters measured frontend handlers. Native Java measured up to six engine slots on the replicas. Replica width-eight warm Java qualified 8/8 individual jobs with six active. Shared warm width-six qualified 5/6. Both failed extended multi-tool qualification. |
+| EXL3 Q8 target KV, drafting off, layer split | **105.44** wall output tok/s at six growing, **115.24** at eight growing, and **138.58** in the second fixed 90K warm wave at eight. Both growing widths retained all six rounds. | All 28 layer-split Java jobs qualified. This uses different `4.17bpw_h5_ng8` target weights. The base TP2 variant measured **110.40** at eight growing and its Java harness exited at preflight before any model request. |
+| SGLang SM86 attention primitive | Four numerical cases passed across both GPUs, with 65,536 bytes of shared memory per block. | Primitive eager and graph replay evidence only. |
+
+GGUF and Poly use Unsloth revision `93903a4ac761af2b3f55e5f42e42a5264031f542`. The GGUF DFlash2 source is RadixArk revision `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` converted to Q4_0 for the pinned llama.cpp fork. Poly quantizes the same source in its own runtime. The EXL3 target is turboderp Qwen4-35B-A3B EXL3 revision `c8255d8730af5ab02f503ca81cad3c89b3f0d112`. Download and build pins for the public recipes are in the [README](README.md). These screens are single runs. Repeated interleaved trials, raw-plus-CPU-KV and raw-plus-DFlash2 combinations, the full SGLang model and the Q8 draft grid were outside this release comparison. A matched comparison with the earlier separate 27B deployment was also outside this screen.
+
+## Memory and portability
+
+The reference host used one AMD EPYC 7643P 48-core socket and approximately 503 GiB usable RAM. Both 24 GiB cards ran at 350 W with PCIe 4.0 ×16 links in one NUMA node and peer access disabled. Table values list both cards. TP2 stores partitions on both cards and counts the logical KV pool once. Free VRAM is a sampled device-level measurement.
+
+| Profile | GPU KV GiB per card → total | Logical target tokens | Ready free MiB | Minimum sampled load free MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Tuned stock MTP1 | 6.67 / 6.67 → 13.34 | 876,544 | 2,974 / 2,974 | 1,932 / 1,932 |
+| Crucible MTP1 | 6.84 / 6.84 → 13.68 | 899,481 | 2,968 / 2,968 | 1,926 / 1,926 |
+| Raw nine slots MTP1 | 6.79 / 6.79 → 13.58 | 892,928 | 2,974 / 2,974 | 1,932 / 1,932 |
+| Native CPU KV MTP1, 12 slots | 6.51 / 6.51 → 13.02 | 855,244 | 2,970 / 2,970 | 1,908 / 1,908 |
+| Native CPU KV off, 16 slots | 7.03 / 7.03 → 14.06 | 1,069,271 | 2,946 / 2,946 | 1,904 / 1,904 |
+| EXL3 layer split, drafting off | 8.25 / 5.50 → 13.75 | 1,048,576 | 2,362 / 11,690 | 1,628 / 11,160 |
+| EXL3 base TP2, drafting off | 6.875 / 6.875 → 13.75 | 1,048,576 | 6,253 / 6,653 | 5,673 / 6,041 |
+
+The vLLM figures are rounded allocator reports. MTP1 rows combine target and MTP KV and leave the separate draft bytes unknown. Off rows have no draft KV. EXL3 reports direct target KV plus QSA tensor bytes. Crucible's 899,481-token pool can hold eight homogeneous ~106.2K prompts or six ~130.2K prompts by arithmetic before paging overhead and generation. Actual cache retention depends on history and workload.
+
+Crucible's two workers used **38.56 GiB combined PSS at readiness**. The tested CPU-KV profiles used **61.5–61.9 GiB** across their workers at readiness, with 24 GiB total configured native CPU KV. Worker PSS includes shared pages in proportion and describes neither total host memory nor peak under load. CPU resources, other processes, mapped files and cache residency matter. **64 and 128 GiB are untested planning tiers**, and the 64 GiB tier has no demonstrated CPU-KV fit.
+
+Each GGUF replica configured a 327,680-cell pool. Timed runs omitted disaggregated buffer bytes. The external Q8_0 Engram tensor occupies about 20.27 GiB of its file. Resident mmap pages may be shared across listeners. In PolyStrata’s 16 GiB/listener timed run the peak parked payloads were **15.999 / 15.997 GiB** with **65 cumulative evictions per listener** across the whole trial. Those evictions coexisted with all six retained rounds at each tested offered width.

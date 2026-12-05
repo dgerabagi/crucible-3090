@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Launch a loopback PolyStrata listener using local Qwen4 GGUF weights."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+from setup_poly import DEFAULT_CACHE, RELEASE
+
+
+HOST = "127.0.0.1"
+SHARD = re.compile(r"Qwen4-35B-A3B-UD-[A-Za-z0-9_]+-00001-of-00002\.gguf")
+
+
+def integer(env, name, default, minimum=1, maximum=None):
+    value = env.get(name, str(default))
+    if not re.fullmatch(r"[0-9]{1,9}", value):
+        raise ValueError(f"{name} must be a decimal integer")
+    number = int(value)
+    if number < minimum or (maximum is not None and number > maximum):
+        bounds = f"{minimum} to {maximum}" if maximum is not None else f"at least {minimum}"
+        raise ValueError(f"{name} must be {bounds}")
+    return number
+
+
+def path_from_env(env, name):
+    value = env.get(name)
+    if not value:
+        raise ValueError(f"Set {name} to a local path")
+    return Path(value).expanduser().resolve()
+
+
+def config_for(layout, draft, env):
+    is_split = layout == "layer"
+    slots = integer(env, "SLOTS", 1)
+    if draft != "off" and (is_split or slots > 1):
+        raise ValueError("The pinned PolyStrata DFlash2 path requires a single-slot replica")
+    count = 2 if is_split else 1
+    default_devices = "0,1" if is_split else "0"
+    devices = env.get("CUDA_VISIBLE_DEVICES", default_devices)
+    indices = devices.split(",")
+    if (len(indices) != count or any(not re.fullmatch(r"0|[1-9][0-9]{0,2}", i) for i in indices)
+            or len(set(indices)) != count):
+        raise ValueError(f"{layout} needs {count} distinct NVIDIA GPU indices in CUDA_VISIBLE_DEVICES")
+
+    cache = Path(env.get("POLY_RUNTIME_CACHE", DEFAULT_CACHE)).expanduser().resolve()
+    runtime = cache / RELEASE
+    terminal = runtime / "source/terminal"
+    engine = runtime / "engine/strata-poly"
+    if not (terminal / "serve/server.py").is_file() or not engine.is_file() or not os.access(engine, os.X_OK):
+        raise ValueError(f"Stage the pinned runtime with runtime/setup_poly.py at {cache}")
+    model_value = env.get("MODEL_PATH")
+    if not model_value:
+        raise ValueError("Set MODEL_PATH to the first Unsloth Qwen4-35B-A3B GGUF shard")
+    model = Path(model_value).expanduser().absolute()
+    if not SHARD.fullmatch(model.name) or not model.is_file():
+        raise ValueError("MODEL_PATH must point to the first shard of the Unsloth Qwen4-35B-A3B GGUF")
+    second = model.with_name(model.name.replace("00001-of-00002", "00002-of-00002"))
+    if not second.is_file():
+        raise ValueError(f"Keep the second model shard alongside the first: {second}")
+    tokenizer = path_from_env(env, "POLY_TOKENIZER")
+    for name in ("vocab.json", "chat_template.jinja"):
+        if not (tokenizer / name).is_file():
+            raise ValueError(f"POLY_TOKENIZER is missing {name}. Extract it from the first target shard.")
+    if env.get("PLE_PATH"):
+        raise ValueError("PolyStrata opens the bundled Engram shard. Use the llama.cpp launcher with PLE_PATH.")
+
+    args = ["--model", str(model), "--max-context", str(integer(env, "CONTEXT", 131072)), "--kv", "q8_0",
+            "--threads", str(integer(env, "THREADS", 12)),
+            "--conversation-cache-mib", str(integer(env, "CACHE_RAM_MIB", 4096, minimum=0)),
+            # Always explicit: the engine otherwise enables suffix lookup (3) even with --no-draft.
+            "--lookup", str(integer(env, "LOOKUP_TOKENS", 0, minimum=0, maximum=64))]
+    if "CACHE_SLOTS" in env:
+        # Only when set: otherwise the engine keeps its default of 4 parked conversations.
+        args += ["--conversation-cache-slots", str(integer(env, "CACHE_SLOTS", 0, minimum=0, maximum=1024))]
+    config = {"exe": str(engine), "args": args, "cwd": str(runtime), "tokenizer": str(tokenizer),
+              "model_name": env.get("MODEL_ALIAS", "qwen4-35b-a3b"), "arch": "qwen4exp", "host": HOST,
+              "port": integer(env, "PORT", 8000, maximum=65535), "gpus_asked": True,
+              "gpu": [int(index) for index in indices] if is_split else int(indices[0]),
+              "drafting": "off" if draft == "off" else "dflash2", "open_browser": False}
+    if is_split:
+        config["layer_split"] = str(integer(env, "POLY_SPLIT_LAYER", 20, maximum=39))
+    if env.get("POLY_CUDA_LIB_DIR"):
+        libdir = path_from_env(env, "POLY_CUDA_LIB_DIR")
+        if not libdir.is_dir():
+            raise ValueError(f"POLY_CUDA_LIB_DIR is not a directory: {libdir}")
+        config["lib_dirs"] = [str(libdir)]
+    if draft == "off":
+        args.append("--no-draft")
+        config["mtp"] = False
+    else:
+        draft_dir = path_from_env(env, "DRAFT_PATH")
+        weights = draft_dir / "model.safetensors"
+        if not weights.is_file() or not (draft_dir / "config.json").is_file():
+            raise ValueError("DRAFT_PATH must contain RadixArk DFlash2 model.safetensors and config.json")
+        args += ["--draft-model", str(weights)]
+        config["env"] = {"STRATA_POLY_DF2_QUANT": draft}
+    return terminal, config, slots, devices
+
+
+def launch(layout, draft, env):
+    terminal, config, slots, devices = config_for(layout, draft, env)
+    cache = Path(env.get("POLY_RUNTIME_CACHE", DEFAULT_CACHE)).expanduser()
+    runs = Path(env.get("POLY_RUN_DIR", cache / "runs")).expanduser().resolve()
+    runs.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix=f"port-{config['port']}-", dir=runs))
+    config["log"] = str(run / "engine.log")
+    profile = run / "strata.json"
+    profile.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+    python = sys.executable
+    command = [python, "-B", "-m", "serve.server", "--engine", "strata", "--config", str(profile),
+               "--host", HOST, "--port", str(config["port"]), "--parallel", str(slots),
+               "--offline", "--no-api-key"]
+    server_env = {**env, "CUDA_VISIBLE_DEVICES": devices, "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                  "STRATA_NO_ACQUIRE": "1", "STRATA_NO_PRESET": "1"}
+    for name in ("CACHE", "CONFIG", "DATA", "STATE"):
+        directory = run / name.lower()
+        directory.mkdir()
+        server_env[f"XDG_{name}_HOME"] = str(directory)
+    server_env.pop("STRATA_POLY_DF2_QUANT", None)
+    print(f"PolyStrata config and engine log directory: {run}", file=sys.stderr, flush=True)
+    os.chdir(terminal)
+    os.execve(python, command, server_env)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("layout", nargs="?", choices=("replica", "layer"), default="replica")
+    parser.add_argument("draft", nargs="?", choices=("off", "q4_0", "q8_0"), default="off")
+    args = parser.parse_args()
+    if sys.platform != "linux":
+        parser.error("PolyStrata serving requires x86-64 Linux")
+    try:
+        launch(args.layout, args.draft, os.environ)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"PolyStrata launch: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
