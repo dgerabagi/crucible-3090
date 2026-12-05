@@ -103,6 +103,36 @@ class WrapperTests(unittest.TestCase):
                 wrapper.select_devices(GPU_INVENTORY, selection)
 
 
+class P2PEnvironmentTests(unittest.TestCase):
+    def test_default_stages_through_host(self):
+        self.assertEqual(wrapper.p2p_environment("1", {}), {"NCCL_P2P_DISABLE": "1", "NCCL_CUMEM_ENABLE": "0"})
+
+    def test_nvlink_stays_the_peer_default(self):
+        self.assertEqual(wrapper.p2p_environment("0", {}), {"NCCL_P2P_DISABLE": "0", "NCCL_P2P_LEVEL": "NVL"})
+
+    def test_pcie_p2p_passes_level_and_allreduce_switches(self):
+        host = {"NCCL_P2P_LEVEL": "SYS", "NCCL_CUMEM_ENABLE": "0", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1",
+                "HF_TOKEN": "unrelated"}
+        self.assertEqual(wrapper.p2p_environment("0", host), {
+            "NCCL_P2P_DISABLE": "0", "NCCL_P2P_LEVEL": "SYS", "NCCL_CUMEM_ENABLE": "0",
+            "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"})
+
+    def test_bad_values_fail(self):
+        for p2p, host in [("2", {}), ("0", {"NCCL_P2P_LEVEL": "LOC"}), ("0", {"NCCL_CUMEM_ENABLE": "yes"}),
+                          ("1", {"VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"})]:
+            with self.subTest(p2p=p2p, host=host), self.assertRaises(ValueError):
+                wrapper.p2p_environment(p2p, host)
+
+    def test_sandbox_gets_the_pcie_p2p_settings(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(root)], check=False))
+        with patch.dict("os.environ", {"NCCL_P2P_LEVEL": "SYS"}):
+            isolated = wrapper.isolation_args(root / "bundle", root / "state", root, None, root / "o",
+                                              [(GPU1, "/dev/nvidia8")], [], "0")
+        self.assertEqual(isolated[isolated.index("NCCL_P2P_LEVEL") + 1], "SYS")
+        self.assertEqual(isolated[isolated.index("NCCL_P2P_DISABLE") + 1], "0")
+
+
 class SetupTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
