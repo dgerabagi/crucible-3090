@@ -47,6 +47,13 @@ OVERLAYS=skinny86,hostar_ce,hostll,draftw8,w8dense,pov,hcfuse,moefast bash launc
 
 `setup_overlays.py` downloads the [lulakien/qwen4-35b-a3b-2x3090](https://github.com/lulakien/qwen4-35b-a3b-2x3090) overlays at commit `40e5cb27` and checks each file's SHA-256. At launch the wrapper checks them again, and checks that every image file an overlay replaces still has the stock bytes it was written against. The files are mounted read-only over the image, and overlay runs keep their own compile caches. `skinny86` and `moefast` replace small-batch GEMM and MoE kernels; `w8dense` runs the dense projections with 8-bit weights; `hcfuse` fuses the hyper-connection step; `draftw8` gives the MTP head 8-bit weights and a reduced draft vocabulary; `hostar_ce` and `hostll` replace small all-reduces with a pinned host path; and `pov` overlaps prefill with communication. The selection leaves out `qsa86` and `gdn86`: together with `w8dense` they shifted decoding enough that the model added a duplicate tool call. MTP2 needs `BLOCK_SIZE=2176`. With 2,112, vLLM rounds the hybrid page up to 4,224 tokens, shrinking the KV pool and stopping prefix reuse.
 
+On a driver that allows GeForce peer access (the tinygrad P2P open kernel modules), set `NCCL_P2P_DISABLE=0` and `NCCL_P2P_LEVEL=SYS` (cards on different root complexes) and leave out `hostar_ce`, `hostll` and `pov`, which require host staging. `CUSTOM_ALLREDUCE=1` keeps vLLM's custom all-reduce, and `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1` adds FlashInfer's PCIe IPC all-reduce for decode. The defaults stay without peer access. [P2P measurements](RESULTS.md#pcie-peer-to-peer-screens-5-december-2026)
+
+```bash
+NCCL_P2P_DISABLE=0 NCCL_P2P_LEVEL=SYS CUSTOM_ALLREDUCE=1 \
+OVERLAYS=skinny86,draftw8,w8dense,hcfuse,moefast bash launch-vllm.sh mtp2
+```
+
 The previous profile remains the control: raw host all-reduce, MTP1 and a 2,112-token page. Build and smoke-test the raw extension with both selected cards idle, then launch with `BLOCK_SIZE=2112` and no `OVERLAYS`:
 
 ```bash

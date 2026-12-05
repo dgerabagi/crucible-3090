@@ -68,6 +68,21 @@ All rows use MTP1 on the 2,112-token page unless stated. Speeds are aggregate ou
 
 `hostar_ce`, `hostll` and `pov` produced output distributions identical to the raw collective on the probes. The regression came from `w8dense` together with `qsa86` and `gdn86`, and grew when `hcfuse` was added. `w8dense` and `hcfuse` without the other two stayed within the before profile's own spread. MTP2 keeps a second draft step's KV, so its pool is 7% smaller than the same overlays with MTP1. It is still 8% larger than the before profile.
 
+## PCIe peer-to-peer screens, 5 December 2026
+
+The [tinygrad P2P open kernel modules](https://github.com/tinygrad/open-gpu-kernel-modules) (580.178.04-p2p) give the two cards peer access. They sit on different root complexes with no PCIe switch, so NCCL needs `NCCL_P2P_LEVEL=SYS`. Peer copies run at 26.40 / 26.39 GB/s, against 10.96 / 11.04 GB/s staged through host memory, with every byte verified. BAR1 grows from 256 MiB to 32 GiB. With peer access `hostar_ce`, `hostll` and `pov` do not apply, so the P2P runs load the other five overlays (`skinny86`, `draftw8`, `w8dense`, `hcfuse`, `moefast`). MTP2, the 2,176-token page and every other setting are unchanged. Each P2P run is compared with the adopted profile on the stock driver, measured the same day with the same harness and prompts. Every P2P run passed its quality checks.
+
+| Short prompts, mean of three waves, aggregate output tok/s | 1 | 2 | 4 | 8 | KV pool |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Adopted profile, no P2P | 269.31 | 425.54 | 618.63 | 681.67 | 968,654 |
+| P2P, NCCL only (custom all-reduce off) | 268.18 | 424.19 | 632.22 | 827.06 (+21.3%) | 906,314 |
+| P2P, vLLM custom all-reduce (`CUSTOM_ALLREDUCE=1`) | 285.27 (+5.9%) | 456.06 (+7.2%) | 680.29 (+10.0%) | 862.96 (+26.6%) | 939,882 |
+| P2P, FlashInfer PCIe IPC all-reduce for decode, then custom | 292.82 (+8.7%) | 486.81 (+14.4%) | 709.88 (+14.7%) | 882.18 (+29.4%) | 930,291 |
+
+With vLLM custom all-reduce, six warm rounds of growing 54K–130K histories reached **541.29 tok/s at six conversations (+11.3% over 486.37) and 590.05 at eight (+7.4% over 549.41)**. p95 time to first token fell from 2.83 to 2.55 s at six and from 3.53 to 3.31 s at eight. Extended quality, including strict retrieval, passed. The FlashInfer path was not run on growing histories.
+
+The open modules do not support Pascal cards, so a GTX 1080 in the same machine disappears from the driver. Crucible stays on the stock driver until the studio work that used that card has another home.
+
 ## Previous profile
 
 **492.37 → 785.27 output tok/s (+59.5%)** across eight offered long-context conversations in the second warm wave. The previous installed configuration peaked at six active sequences. Crucible peaked at eight. This preliminary comparison includes changes to batching, slot count, Engram placement and the collective. The installed run also used an older harness and counter-settling protocol.
