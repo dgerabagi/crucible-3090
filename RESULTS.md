@@ -79,9 +79,11 @@ The [tinygrad P2P open kernel modules](https://github.com/tinygrad/open-gpu-kern
 | P2P, vLLM custom all-reduce (`CUSTOM_ALLREDUCE=1`) | 285.27 (+5.9%) | 456.06 (+7.2%) | 680.29 (+10.0%) | 862.96 (+26.6%) | 939,882 |
 | P2P, FlashInfer PCIe IPC all-reduce for decode, then custom | 292.82 (+8.7%) | 486.81 (+14.4%) | 709.88 (+14.7%) | 882.18 (+29.4%) | 930,291 |
 
-With vLLM custom all-reduce, six warm rounds of growing 54K–130K histories reached **541.29 tok/s at six conversations (+11.3% over 486.37) and 590.05 at eight (+7.4% over 549.41)**. p95 time to first token fell from 2.83 to 2.55 s at six and from 3.53 to 3.31 s at eight. Extended quality, including strict retrieval, passed. The FlashInfer path was not run on growing histories.
+With vLLM custom all-reduce, six warm rounds of growing 54K–130K histories reached **541.29 tok/s at six conversations (+11.3% over 486.37) and 590.05 at eight (+7.4% over 549.41)**. p95 time to first token fell from 2.83 to 2.55 s at six and from 3.53 to 3.31 s at eight. Extended quality, including strict retrieval, passed.
 
-The open modules do not support Pascal cards, so a GTX 1080 in the same machine disappears from the driver. Crucible stays on the stock driver until the studio work that used that card has another home.
+On 6 December the FlashInfer path ran the same growing histories: **551.51 tok/s at six conversations (+13.4% over 486.37) and 609.73 at eight (+11.0% over 549.41)**, 1.9% and 3.3% above the custom all-reduce. It then passed all twelve stages of the qualification run on the P2P driver: quality, extended quality, repeated tools, throughput, Java, long generation, long tail, Hermes at both reasoning settings, vision, loaded clients and public coding.
+
+The open modules do not support Pascal cards, so a GTX 1080 in the same machine disappears from the driver. That card's work moved to another machine, and since 6 December 2026 the reference machine serves the P2P profile with FlashInfer's PCIe IPC all-reduce. The stock-driver profile remains the default launch and the rollback.
 
 ## Previous profile
 
